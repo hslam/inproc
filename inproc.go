@@ -113,6 +113,10 @@ func Dial(address string) (net.Conn, error) {
 	addrs.locker.RUnlock()
 	l.locker.Lock()
 	for {
+		if atomic.LoadInt32(&l.closed) != 0 {
+			l.locker.Unlock()
+			return nil, net.ErrClosed
+		}
 		if len(l.accepters) > 0 {
 			accepter = l.accepters[len(l.accepters)-1]
 			l.accepters = l.accepters[:len(l.accepters)-1]
@@ -166,22 +170,32 @@ func (l *listener) Accept() (net.Conn, error) {
 	accepter := &accepter{conn: &conn{w: w, laddr: l.laddr}, reader: r}
 	accepter.done = make(chan struct{})
 	l.locker.Lock()
+	if atomic.LoadInt32(&l.closed) != 0 {
+		l.locker.Unlock()
+		return nil, net.ErrClosed
+	}
 	l.accepters = append(l.accepters, accepter)
 	l.locker.Unlock()
 	l.cond.Signal()
 	select {
 	case <-accepter.done:
-		return accepter.conn, nil
 	case <-l.done:
-		return nil, errors.New("use of closed network connection")
+		if accepter.conn == nil {
+			return nil, net.ErrClosed
+		}
+		// Dial already took this accepter and may still be setting up the connection.
+		<-accepter.done
 	}
+	return accepter.conn, nil
 }
 
 // Close closes the listener.
 // Any blocked Accept operations will be unblocked and return errors.
 func (l *listener) Close() error {
-	if atomic.CompareAndSwapInt32(&l.closed, 0, 1) {
-		close(l.done)
+	if !atomic.CompareAndSwapInt32(&l.closed, 0, 1) {
+		// Wait for the first Close to unregister the address and finish cleanup.
+		<-l.done
+		return nil
 	}
 	addrs.locker.Lock()
 	delete(addrs.listeners, l.laddr)
@@ -193,7 +207,9 @@ func (l *listener) Close() error {
 	l.cond.Broadcast()
 	for _, accepter := range accepters {
 		accepter.Close()
+		accepter.conn = nil
 	}
+	close(l.done)
 	return nil
 }
 
