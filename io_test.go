@@ -4,6 +4,7 @@
 package inproc
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -112,4 +113,93 @@ func TestPipeClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
+}
+
+func TestPipeWriterCloseWithError(t *testing.T) {
+	r, w := Pipe()
+	cause := errors.New("write failed")
+	read := asyncIO(r.Read, make([]byte, 1))
+	waitSleepers(t, &r.pipe.readers, 1)
+	if err := w.CloseWithError(cause); err != nil {
+		t.Fatal(err)
+	}
+	checkIO(t, read, 0, cause)
+	if err := w.CloseWithError(errors.New("second close")); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	checkIO(t, asyncIO(r.Read, nil), 0, cause)
+	checkIO(t, asyncIO(w.Write, nil), 0, io.ErrClosedPipe)
+	if err := r.CloseWithError(errors.New("read failed")); err != nil {
+		t.Fatal(err)
+	}
+	checkIO(t, asyncIO(r.Read, nil), 0, io.ErrClosedPipe)
+	checkIO(t, asyncIO(w.Write, nil), 0, io.ErrClosedPipe)
+}
+
+func TestPipeReaderCloseWithError(t *testing.T) {
+	r, w := Pipe()
+	cause := errors.New("read failed")
+	write := asyncIO(w.Write, []byte("ab"))
+	checkIO(t, asyncIO(r.Read, make([]byte, 1)), 1, nil)
+	waitSleepers(t, &r.pipe.done, 1)
+	queued := asyncIO(w.Write, []byte("c"))
+	waitSleepers(t, &r.pipe.turn, 1)
+	if err := r.CloseWithError(cause); err != nil {
+		t.Fatal(err)
+	}
+	checkIO(t, write, 1, cause)
+	checkIO(t, queued, 0, cause)
+	if err := r.CloseWithError(errors.New("second close")); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	checkIO(t, asyncIO(w.Write, nil), 0, cause)
+	checkIO(t, asyncIO(r.Read, nil), 0, io.ErrClosedPipe)
+	w.Close()
+	checkIO(t, asyncIO(w.Write, nil), 0, io.ErrClosedPipe)
+}
+
+func TestPipeCloseWithNilError(t *testing.T) {
+	r, w := Pipe()
+	if err := w.CloseWithError(nil); err != nil {
+		t.Fatal(err)
+	}
+	w.CloseWithError(errors.New("too late"))
+	checkIO(t, asyncIO(r.Read, nil), 0, io.EOF)
+	r.Close()
+
+	r, w = Pipe()
+	if err := r.CloseWithError(nil); err != nil {
+		t.Fatal(err)
+	}
+	r.CloseWithError(errors.New("too late"))
+	checkIO(t, asyncIO(w.Write, nil), 0, io.ErrClosedPipe)
+	w.Close()
+}
+
+func TestPipeConcurrentCloseWithError(t *testing.T) {
+	r, w := Pipe()
+	first, second := errors.New("first"), errors.New("second")
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	for _, cause := range []error{first, second} {
+		go func(err error) {
+			<-start
+			done <- w.CloseWithError(err)
+		}(cause)
+	}
+	close(start)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_, got := r.Read(nil)
+	if got != first && got != second {
+		t.Fatalf("unexpected close error %v", got)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkIO(t, asyncIO(r.Read, nil), 0, got)
+	r.Close()
 }

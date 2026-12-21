@@ -10,6 +10,8 @@ type PipeReader struct{ pipe }
 
 // Read waits for a write and copies up to len(b) bytes into b.
 // If the read times out, it returns os.ErrDeadlineExceeded.
+// If the read end is closed, it returns io.ErrClosedPipe. If only the write
+// end is closed, Read returns the write end's close error, or io.EOF if none.
 func (r *PipeReader) Read(b []byte) (int, error) {
 	return r.pipe.read(b)
 }
@@ -17,7 +19,16 @@ func (r *PipeReader) Read(b []byte) (int, error) {
 // Close closes the read end and unblocks pending reads and writes.
 // Subsequent reads and writes return io.ErrClosedPipe.
 func (r *PipeReader) Close() error {
-	r.pipe.close(closedRead)
+	return r.CloseWithError(nil)
+}
+
+// CloseWithError closes the read end and unblocks pending reads and writes.
+// Subsequent reads return io.ErrClosedPipe. While the write end remains open,
+// writes return err, or io.ErrClosedPipe if err is nil. Only the first close
+// records an error, though the other end can still be closed later.
+// CloseWithError always returns nil.
+func (r *PipeReader) CloseWithError(err error) error {
+	r.pipe.close(closedRead, err)
 	return nil
 }
 
@@ -32,7 +43,8 @@ func (r *PipeReader) SetReadDeadline(t time.Time) error {
 type PipeWriter struct{ r PipeReader }
 
 // Write waits for readers to copy b. It returns the number of bytes copied,
-// with os.ErrDeadlineExceeded on timeout or io.ErrClosedPipe on close.
+// with os.ErrDeadlineExceeded on timeout, or io.ErrClosedPipe on close.
+// If only the read end closed with an error, it returns that error.
 func (w *PipeWriter) Write(b []byte) (int, error) {
 	return w.r.pipe.write(b)
 }
@@ -40,7 +52,16 @@ func (w *PipeWriter) Write(b []byte) (int, error) {
 // Close closes the write end and unblocks pending reads and writes.
 // Further writes return io.ErrClosedPipe and the reader sees io.EOF.
 func (w *PipeWriter) Close() error {
-	w.r.pipe.close(closedWrite)
+	return w.CloseWithError(nil)
+}
+
+// CloseWithError closes the write end and unblocks pending reads and writes.
+// Further writes return io.ErrClosedPipe. While the read end remains open,
+// reads return err, or io.EOF if err is nil. Only the first close records an
+// error, though the other end can still be closed later.
+// CloseWithError always returns nil.
+func (w *PipeWriter) CloseWithError(err error) error {
+	w.r.pipe.close(closedWrite, err)
 	return nil
 }
 

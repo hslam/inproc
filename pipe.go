@@ -28,25 +28,6 @@ const (
 	closedWrite = writeSide
 )
 
-// readErr and writeErr use the flags observed by the caller when I/O
-// must stop. Zero flags mean the caller detected a timeout.
-func readErr(flags uint32) error {
-	if flags&closedRead != 0 {
-		return io.ErrClosedPipe
-	}
-	if flags != 0 {
-		return io.EOF
-	}
-	return os.ErrDeadlineExceeded
-}
-
-func writeErr(flags uint32) error {
-	if flags != 0 {
-		return io.ErrClosedPipe
-	}
-	return os.ErrDeadlineExceeded
-}
-
 // A pendingWrite tracks the buffer and copy progress for one write chunk.
 // The pipe reuses it across writes until the generation counter wraps.
 // The low 32 bits of state hold the remaining bytes plus one, or zero
@@ -142,6 +123,8 @@ type pipe struct {
 	turn    sleeper // Other writers waiting for the writer slot.
 
 	rd, wd deadline
+
+	closeErr error
 }
 
 func (p *pipe) init() {
@@ -165,6 +148,34 @@ func (p *pipe) replacePendingWrite() *pendingWrite {
 	return w
 }
 
+// readErr and writeErr use the flags observed by the caller when I/O
+// must stop. Zero flags mean the caller detected a timeout.
+// A closed end always returns io.ErrClosedPipe, even when both ends close.
+// If only the other end is closed, reads and writes return closeErr if set,
+// otherwise io.EOF for reads and io.ErrClosedPipe for writes.
+func (p *pipe) readErr(flags uint32) error {
+	if flags&closedRead != 0 {
+		return io.ErrClosedPipe
+	}
+	if flags != 0 {
+		if p.closeErr != nil {
+			return p.closeErr
+		}
+		return io.EOF
+	}
+	return os.ErrDeadlineExceeded
+}
+
+func (p *pipe) writeErr(flags uint32) error {
+	if flags == closedRead && p.closeErr != nil {
+		return p.closeErr
+	}
+	if flags != 0 {
+		return io.ErrClosedPipe
+	}
+	return os.ErrDeadlineExceeded
+}
+
 func (p *pipe) read(b []byte) (int, error) {
 	epoch := p.rd.epoch()
 	for {
@@ -173,7 +184,7 @@ func (p *pipe) read(b []byte) (int, error) {
 		w := p.currentWrite()
 		state := atomic.LoadUint64(&w.state)
 		if flags := atomic.LoadUint32(&p.flags); flags != 0 || p.rd.exceeded(epoch) {
-			return 0, readErr(flags)
+			return 0, p.readErr(flags)
 		}
 		// Wait for a new write if none is pending or the pending write
 		// timed out. The writer may not have revoked it yet.
@@ -205,7 +216,7 @@ func (p *pipe) read(b []byte) (int, error) {
 func (p *pipe) write(b []byte) (int, error) {
 	epoch := p.wd.epoch()
 	if flags := atomic.LoadUint32(&p.flags); flags != 0 || p.wd.exceeded(epoch) {
-		return 0, writeErr(flags)
+		return 0, p.writeErr(flags)
 	}
 	if !atomic.CompareAndSwapUint32(&p.busy, writerIdle, writerActive) {
 		if err := p.acquireWriter(epoch); err != nil {
@@ -271,7 +282,7 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 					s.c.Wait()
 				}
 				s.leave()
-				return int(reserved), writeErr(flags)
+				return int(reserved), p.writeErr(flags)
 			}
 		}
 		s.c.Wait()
@@ -287,8 +298,8 @@ func (p *pipe) acquireWriter(epoch uint64) error {
 	g.enter()
 	for {
 		var err error
-		if atomic.LoadUint32(&p.flags) != 0 {
-			err = io.ErrClosedPipe
+		if flags := atomic.LoadUint32(&p.flags); flags != 0 {
+			err = p.writeErr(flags)
 		} else if p.wd.exceeded(epoch) {
 			err = os.ErrDeadlineExceeded
 		}
@@ -356,7 +367,7 @@ func (p *pipe) setDeadline(t time.Time, side uint32) error {
 			return net.ErrClosed
 		}
 		// Only the other end has closed. I/O on this end already returns
-		// io.EOF or io.ErrClosedPipe, so leave the deadline unchanged.
+		// a close error, so leave the deadline unchanged.
 		return nil
 	}
 	wake := d.set(t, waiters)
@@ -367,21 +378,34 @@ func (p *pipe) setDeadline(t time.Time, side uint32) error {
 	return nil
 }
 
-func (p *pipe) close(side uint32) {
-	for {
-		f := atomic.LoadUint32(&p.flags)
-		if f&side != 0 {
-			return
-		}
-		if atomic.CompareAndSwapUint32(&p.flags, f, f|side) {
-			break
-		}
+// close serializes closers on p.rd.mu so only the first close sets p.closeErr.
+// p.closeErr is written before the atomic store to p.flags and never changes,
+// so callers that observe nonzero flags can read it without a lock.
+// Stopping the write timer under p.wd.mu after storing p.flags ensures a
+// concurrent setDeadline either sees the close or has its timer stopped here.
+func (p *pipe) close(side uint32, err error) {
+	if atomic.LoadUint32(&p.flags)&side != 0 {
+		return
 	}
-	for _, deadlineSide := range [...]uint32{readSide, writeSide} {
-		d, waiters := p.deadlineFor(deadlineSide)
-		d.mu.Lock()
-		d.stopTimer()
-		d.mu.Unlock()
-		waiters.wake()
+
+	rd, readers := p.deadlineFor(readSide)
+	rd.mu.Lock()
+	flags := atomic.LoadUint32(&p.flags)
+	if flags&side != 0 {
+		rd.mu.Unlock()
+		return
 	}
+	if flags == 0 && err != nil {
+		p.closeErr = err
+	}
+	atomic.StoreUint32(&p.flags, flags|side)
+	rd.stopTimer()
+	rd.mu.Unlock()
+	readers.wake()
+
+	wd, writers := p.deadlineFor(writeSide)
+	wd.mu.Lock()
+	wd.stopTimer()
+	wd.mu.Unlock()
+	writers.wake()
 }
