@@ -6,7 +6,6 @@ package inproc
 
 import (
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -46,8 +45,8 @@ func init() {
 
 // conn implements the net.Conn interface.
 type conn struct {
-	r     io.ReadCloser
-	w     io.WriteCloser
+	r     *PipeReader
+	w     *PipeWriter
 	laddr addr
 	raddr addr
 }
@@ -67,6 +66,8 @@ func (c *conn) Close() (err error) {
 	if c.w != nil {
 		err = c.w.Close()
 	}
+	// Dial assigns c.r when it pairs with Accept.
+	// When listener.Close cancels a waiting Accept, c.r is still nil.
 	if c.r != nil {
 		err = c.r.Close()
 	}
@@ -85,25 +86,26 @@ func (c *conn) RemoteAddr() net.Addr {
 
 // SetDeadline implements the net.Conn SetDeadline method.
 func (c *conn) SetDeadline(t time.Time) error {
-	return errors.New("not supported")
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 
 // SetReadDeadline implements the net.Conn SetReadDeadline method.
 func (c *conn) SetReadDeadline(t time.Time) error {
-	return errors.New("not supported")
+	return c.r.SetReadDeadline(t)
 }
 
 // SetWriteDeadline implements the net.Conn SetWriteDeadline method.
 func (c *conn) SetWriteDeadline(t time.Time) error {
-	return errors.New("not supported")
+	return c.w.SetWriteDeadline(t)
 }
 
 // Dial connects to an address.
 func Dial(address string) (net.Conn, error) {
 	raddr := addr{network: network, address: address}
 	var accepter *accepter
-	r, w := io.Pipe()
-	conn := &conn{w: w, laddr: raddr}
 	addrs.locker.RLock()
 	l, ok := addrs.listeners[raddr]
 	if !ok {
@@ -111,6 +113,8 @@ func Dial(address string) (net.Conn, error) {
 		return nil, errors.New("connection refused")
 	}
 	addrs.locker.RUnlock()
+	r, w := Pipe()
+	conn := &conn{w: w, laddr: raddr}
 	l.locker.Lock()
 	for {
 		if atomic.LoadInt32(&l.closed) != 0 {
@@ -119,12 +123,14 @@ func Dial(address string) (net.Conn, error) {
 		}
 		if len(l.accepters) > 0 {
 			accepter = l.accepters[len(l.accepters)-1]
+			l.accepters[len(l.accepters)-1] = nil
 			l.accepters = l.accepters[:len(l.accepters)-1]
 			break
 		}
 		l.cond.Wait()
 	}
 	l.locker.Unlock()
+	// Each side of this connection reads from the pipe the other side writes to.
 	conn.r = accepter.reader
 	conn.raddr = conn.laddr
 	accepter.conn.r = r
@@ -145,7 +151,7 @@ type listener struct {
 
 type accepter struct {
 	*conn
-	reader io.ReadCloser
+	reader *PipeReader
 	done   chan struct{}
 }
 
@@ -166,7 +172,7 @@ func Listen(address string) (net.Listener, error) {
 
 // Accept waits for and returns the next connection to the listener.
 func (l *listener) Accept() (net.Conn, error) {
-	r, w := io.Pipe()
+	r, w := Pipe()
 	accepter := &accepter{conn: &conn{w: w, laddr: l.laddr}, reader: r}
 	accepter.done = make(chan struct{})
 	l.locker.Lock()
