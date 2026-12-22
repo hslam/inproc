@@ -114,6 +114,79 @@ func TestDeadline(t *testing.T) {
 	}
 }
 
+// TestClearDeadline clears a live deadline while Read and Write are blocked.
+// Clearing must stop both timers, clear both deadlines, and let the I/O complete.
+// The second iteration starts from an expired deadline to cover a nonzero epoch.
+func TestClearDeadline(t *testing.T) {
+	c, peer := deadlinePair(t)
+	for _, until := range []time.Time{{}, time.Now().Add(-time.Second)} {
+		if err := c.SetDeadline(until); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetDeadline(time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		readTimer, writeTimer := c.r.pipe.rd.timer, c.w.r.pipe.wd.timer
+		if readTimer == nil || writeTimer == nil {
+			t.Fatal("expected both read and write deadline timers")
+		}
+		read := asyncIO(c.Read, make([]byte, 1))
+		write := asyncIO(c.Write, []byte("x"))
+		waitSleepers(t, &c.r.pipe.readers, 1)
+		waitSleepers(t, &c.w.r.pipe.done, 1)
+		// Clear twice. The first clears the live deadline, and the second
+		// runs when no deadline is set.
+		for i := 0; i < 2; i++ {
+			if err := c.SetDeadline(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			// Stop returns false when a timer has already stopped or fired.
+			// With an hour left, false means clearing stopped it and left it stopped.
+			if readTimer.Stop() {
+				t.Fatal("read deadline timer still running after clear")
+			}
+			if writeTimer.Stop() {
+				t.Fatal("write deadline timer still running after clear")
+			}
+			if v := c.r.pipe.rd.load(); v != nil && !v.at.IsZero() {
+				t.Fatalf("read deadline still set to %v after clear", v.at)
+			}
+			if v := c.w.r.pipe.wd.load(); v != nil && !v.at.IsZero() {
+				t.Fatalf("write deadline still set to %v after clear", v.at)
+			}
+		}
+		checkIO(t, asyncIO(peer.Write, []byte("y")), 1, nil)
+		checkIO(t, asyncIO(peer.Read, make([]byte, 1)), 1, nil)
+		checkIO(t, read, 1, nil)
+		checkIO(t, write, 1, nil)
+	}
+}
+
+// TestExpiredDeadlineTimers sets an expired deadline on a connection with an
+// active read timer and no write timer. It must stop the read timer, create
+// no write timer, and time out both Read and Write.
+func TestExpiredDeadlineTimers(t *testing.T) {
+	c, _ := deadlinePair(t)
+	if err := c.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	readTimer := c.r.pipe.rd.timer
+	if readTimer == nil {
+		t.Fatal("expected a read deadline timer")
+	}
+	if err := c.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if readTimer.Stop() {
+		t.Fatal("read timer still running after setting an expired deadline")
+	}
+	if c.w.r.pipe.wd.timer != nil {
+		t.Fatal("created a timer for an expired write deadline")
+	}
+	checkIO(t, asyncIO(c.Read, make([]byte, 1)), 0, os.ErrDeadlineExceeded)
+	checkIO(t, asyncIO(c.Write, []byte("x")), 0, os.ErrDeadlineExceeded)
+}
+
 func TestWriteDeadlineReset(t *testing.T) {
 	c, peer := deadlinePair(t)
 	buf := make([]byte, 1)

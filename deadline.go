@@ -18,6 +18,10 @@ type snapshot struct {
 	at    time.Time
 }
 
+// clearedDeadline is a shared, immutable snapshot for a cleared deadline at epoch 0.
+// Reusing it avoids an allocation. A nonzero epoch still needs its own snapshot.
+var clearedDeadline snapshot
+
 func (v *snapshot) expired() bool { return v != nil && !v.at.IsZero() && time.Until(v.at) <= 0 }
 
 // deadlineWaiters groups the waiters for one deadline. A close or timeout
@@ -47,41 +51,61 @@ func (d *deadline) load() *snapshot { return (*snapshot)(atomic.LoadPointer(&d.p
 
 func (d *deadline) store(v *snapshot) { atomic.StorePointer(&d.ptr, unsafe.Pointer(v)) }
 
-// replace publishes a new snapshot and reports whether the old deadline
+// replace publishes a snapshot and reports whether the old deadline
 // had expired. If so, it advances the epoch so pending operations time out.
+// Published snapshots may be shared and are never modified.
 // The caller holds d.mu.
 func (d *deadline) replace(t time.Time) (*snapshot, bool) {
-	next := &snapshot{at: t}
+	old := d.load()
+	var oldExpired bool
 	if !t.IsZero() {
 		// Rebuild t from time.Now so it carries a monotonic reading. Then a system
 		// clock change cannot make expired() disagree with the timer.
 		now := time.Now()
-		next.at = now.Add(t.Sub(now))
+		t = now.Add(t.Sub(now))
+		// Same check as old.expired(), reusing now.
+		oldExpired = old != nil && !old.at.IsZero() && !now.Before(old.at)
+	} else {
+		oldExpired = old.expired()
 	}
-	old := d.load()
-	oldExpired := old.expired()
+	var epoch uint64
 	if old != nil {
-		next.epoch = old.epoch
+		epoch = old.epoch
 	}
 	if oldExpired {
-		next.epoch++
+		epoch++
+	}
+	next := &clearedDeadline
+	if !t.IsZero() || epoch != 0 {
+		next = &snapshot{epoch: epoch, at: t}
 	}
 	d.store(next)
 	return next, oldExpired
 }
 
 // set updates the deadline and its timer. The caller holds d.mu.
-// It reports whether to wake waiters after unlocking. The timer keeps
-// the waiters supplied when it was created.
+// It reports whether to wake waiters after unlocking. The timer is created
+// on the first future deadline and keeps the waiters passed in that call.
 func (d *deadline) set(t time.Time, waiters deadlineWaiters) bool {
+	if t.IsZero() {
+		if old := d.load(); old == nil || old.at.IsZero() {
+			// No deadline is set. No timer is running, the epoch does not
+			// change, and no waiter needs waking.
+			return false
+		}
+		_, oldExpired := d.replace(t)
+		d.stopTimer()
+		return oldExpired
+	}
 	next, oldExpired := d.replace(t)
-	newExpired := next.expired()
-	if newExpired || t.IsZero() {
+	remaining := time.Until(next.at)
+	newExpired := remaining <= 0
+	if newExpired {
 		d.stopTimer()
 	} else if d.timer == nil {
-		d.timer = time.AfterFunc(time.Until(next.at), waiters.wake)
+		d.timer = time.AfterFunc(remaining, waiters.wake)
 	} else {
-		d.timer.Reset(time.Until(next.at))
+		d.timer.Reset(remaining)
 	}
 	// If the old deadline expired, waiters must see the epoch change.
 	// If the new deadline has already expired, no timer will wake them.
