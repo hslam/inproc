@@ -113,8 +113,7 @@ type pipe struct {
 	current    unsafe.Pointer
 	generation uint32
 
-	busy           uint32 // writerIdle, writerActive, or reservedForWaiter
-	turnWakeQueued uint32 // 1 suppresses duplicate wake-ups for writers waiting on turn
+	busy uint32 // writerIdle, writerActive, or reservedForWaiter
 
 	flags uint32 // closedRead and closedWrite
 
@@ -193,8 +192,15 @@ func (p *pipe) read(b []byte) (int, error) {
 			readers.enter()
 			// A write, close, or timeout may have occurred before this
 			// reader registered in enter. Recheck all three before waiting.
-			if p.shouldWaitForWrite(epoch) {
+			for p.shouldWaitForWrite(epoch) {
 				readers.c.Wait()
+				// If readers.wakePending is 0, break and recheck in the outer loop.
+				// Otherwise clear it, then recheck in shouldWaitForWrite in case
+				// another reader already took the bytes.
+				if atomic.LoadUint32(&readers.wakePending) == 0 {
+					break
+				}
+				atomic.StoreUint32(&readers.wakePending, 0)
 			}
 			readers.leave()
 			continue
@@ -207,7 +213,9 @@ func (p *pipe) read(b []byte) (int, error) {
 			p.done.wakeOne()
 		}
 		if n < left {
-			p.readers.wakeOne()
+			// This read took only part of the write, but another reader
+			// may already have taken the rest. Ask a waiting reader to recheck.
+			p.readers.ensureWake()
 		}
 		return n, nil
 	}
@@ -317,7 +325,7 @@ func (p *pipe) acquireWriter(epoch uint64) error {
 			break
 		}
 		g.c.Wait()
-		atomic.StoreUint32(&p.turnWakeQueued, 0)
+		atomic.StoreUint32(&g.wakePending, 0)
 		if atomic.CompareAndSwapUint32(&p.busy, reservedForWaiter, writerActive) {
 			break
 		}
@@ -340,14 +348,7 @@ func (p *pipe) releaseWriter() {
 	}
 	atomic.StoreUint32(&p.busy, writerIdle)
 	// Avoid signaling again until a woken writer has had a chance to run.
-	if atomic.LoadInt32(&g.n) != 0 && atomic.LoadUint32(&p.turnWakeQueued) == 0 {
-		g.mu.Lock()
-		if atomic.LoadInt32(&g.n) != 0 && atomic.LoadUint32(&p.turnWakeQueued) == 0 {
-			atomic.StoreUint32(&p.turnWakeQueued, 1)
-			g.c.Signal()
-		}
-		g.mu.Unlock()
-	}
+	g.ensureWake()
 }
 
 // deadlineFor pairs each deadline with the waiters to wake on timeout or close.

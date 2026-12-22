@@ -14,9 +14,10 @@ import (
 // n counts goroutines between enter and leave.
 // A goroutine may have incremented n without calling Wait yet.
 type sleeper struct {
-	n  int32
-	mu sync.Mutex
-	c  sync.Cond
+	n           int32
+	mu          sync.Mutex
+	wakePending uint32
+	c           sync.Cond
 }
 
 func (s *sleeper) init() { s.c.L = &s.mu }
@@ -49,4 +50,22 @@ func (s *sleeper) wakeAll() {
 		s.mu.Unlock()
 		s.c.Broadcast()
 	}
+}
+
+// ensureWake signals one waiter when waiters exist and wakePending is 0,
+// avoiding duplicate signals while one is pending. Any waiter returning from
+// Wait may clear wakePending, so every waiter must recheck its condition.
+func (s *sleeper) ensureWake() {
+	if atomic.LoadInt32(&s.n) != 0 && atomic.LoadUint32(&s.wakePending) == 0 {
+		s.signal()
+	}
+}
+
+func (s *sleeper) signal() {
+	s.mu.Lock()
+	if atomic.LoadInt32(&s.n) != 0 && atomic.LoadUint32(&s.wakePending) == 0 {
+		atomic.StoreUint32(&s.wakePending, 1)
+		s.c.Signal()
+	}
+	s.mu.Unlock()
 }

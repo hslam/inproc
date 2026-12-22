@@ -35,6 +35,30 @@ func TestPipe(t *testing.T) {
 	}
 }
 
+func TestPipePartialReads(t *testing.T) {
+	r, w := Pipe()
+	defer r.Close()
+	defer w.Close()
+
+	const data = "abcd"
+	var buf [len(data)]byte
+	var reads [len(data)]<-chan ioResult
+	for i := range reads {
+		reads[i] = asyncIO(r.Read, buf[i:i+1])
+	}
+	waitSleepers(t, &r.pipe.readers, int32(len(reads)))
+	write := asyncIO(w.Write, []byte(data))
+	for _, read := range reads {
+		checkIO(t, read, 1, nil)
+	}
+	checkIO(t, write, len(data), nil)
+	for i := range data {
+		if strings.IndexByte(string(buf[:]), data[i]) < 0 {
+			t.Fatalf("missing %q in %q", data[i], buf[:])
+		}
+	}
+}
+
 func TestPipeDeadline(t *testing.T) {
 	r, w := Pipe()
 	defer r.Close()
