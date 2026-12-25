@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -55,6 +57,93 @@ func TestPipePartialReads(t *testing.T) {
 	for i := range data {
 		if strings.IndexByte(string(buf[:]), data[i]) < 0 {
 			t.Fatalf("missing %q in %q", data[i], buf[:])
+		}
+	}
+}
+
+func TestPipeConcurrentEmptyRead(t *testing.T) {
+	r, w := Pipe()
+	defer r.Close()
+	defer w.Close()
+
+	empty := asyncIO(func(b []byte) (int, error) {
+		for {
+			if n, err := r.Read(b); n != 0 || err != nil {
+				return n, err
+			}
+			runtime.Gosched()
+		}
+	}, nil)
+	waitSleepers(t, &r.pipe.readers, 1)
+
+	want := strings.Repeat("x", 512)
+	buf := make([]byte, len(want))
+	read := asyncIO(func(b []byte) (int, error) { return io.ReadFull(r, b) }, buf)
+	src := []byte(want)
+	for i := range src {
+		if n, err := w.Write(src[i : i+1]); n != 1 || err != nil {
+			t.Fatalf("Write returned (%d, %v)", n, err)
+		}
+	}
+	w.Close()
+	checkIO(t, read, len(buf), nil)
+	checkIO(t, empty, 0, io.EOF)
+	if string(buf) != want {
+		t.Fatalf("read %q, want %q", buf, want)
+	}
+}
+
+func TestPipeWriteBufferReuse(t *testing.T) {
+	r, w := Pipe()
+	defer r.Close()
+	defer w.Close()
+
+	want := strings.Repeat("x", 32<<10)
+	src := []byte(want)
+	dst := make([]byte, len(src))
+	write := asyncIO(w.Write, src)
+	waitSleepers(t, &r.pipe.done, 1)
+	read := asyncIO(r.Read, dst)
+	checkIO(t, write, len(src), nil)
+	for i := range src {
+		src[i] = 0
+	}
+	checkIO(t, read, len(dst), nil)
+	if string(dst) != want {
+		t.Fatal("reusing the write buffer changed the data read")
+	}
+}
+
+type wakeRecorder struct {
+	sync.Locker
+	done  *sleeper
+	early bool
+}
+
+func (l *wakeRecorder) Lock() {
+	l.Locker.Lock()
+	if l.done.wakePending != 0 {
+		l.early = true
+	}
+}
+
+func TestPipeWakeThreshold(t *testing.T) {
+	for _, size := range []int{3, 4, 7, 8} {
+		r, w := Pipe()
+		p := &r.pipe
+		p.updateWakeBackoff(4, 2)
+		l := &wakeRecorder{Locker: &p.done.mu, done: &p.done}
+		p.done.c.L = l
+
+		write := asyncIO(w.Write, make([]byte, size))
+		waitSleepers(t, &p.done, 1)
+		checkIO(t, asyncIO(r.Read, make([]byte, 8)), size, nil)
+		checkIO(t, write, size, nil)
+		if l.early != (size < 4) {
+			t.Fatalf("size %d: early wake = %v", size, l.early)
+		}
+		if size >= 4 && p.skipEarlyWakes != 1 {
+			t.Fatalf("size %d: got %d skips remaining, want 1", size, p.skipEarlyWakes)
 		}
 	}
 }

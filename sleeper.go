@@ -24,11 +24,11 @@ func (s *sleeper) init() { s.c.L = &s.mu }
 
 func (s *sleeper) enter() {
 	s.mu.Lock()
-	atomic.AddInt32(&s.n, 1)
+	atomic.StoreInt32(&s.n, s.n+1)
 }
 
 func (s *sleeper) leave() {
-	atomic.AddInt32(&s.n, -1)
+	atomic.StoreInt32(&s.n, s.n-1)
 	s.mu.Unlock()
 }
 

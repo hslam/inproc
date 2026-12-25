@@ -5,6 +5,7 @@ package inproc
 
 import (
 	"io"
+	"math/bits"
 	"net"
 	"os"
 	"sync/atomic"
@@ -117,6 +118,13 @@ type pipe struct {
 
 	flags uint32 // closedRead and closedWrite
 
+	// Hints for the early writer wake in read. The writer updates them only
+	// when no reader holds a reservation, so a reader with one can read them.
+	// A size class is bits.Len32(size). Sizes 4-7 are class 3 and 8-15 are class 4.
+	minSkipClass   uint8 // During backoff, this class and larger never wake the writer early, while smaller ones may.
+	skipEarlyWakes uint8 // Remaining skips. Zero allows retrying early writer wakes and updating minSkipClass.
+	wakeBackoff    uint8 // Backoff level used to calculate later skip counts. It may change before reuse.
+
 	readers sleeper // Readers waiting for a write.
 	done    sleeper // The active writer waiting for readers to finish copying.
 	turn    sleeper // Other writers waiting for the writer slot.
@@ -209,7 +217,21 @@ func (p *pipe) read(b []byte) (int, error) {
 		if !ok {
 			continue
 		}
-		if w.consume(b[:n], left) {
+		// Signal the writer before copying so its wake-up overlaps with the copy.
+		// Check n > 0 first because Read(nil) on a non-empty write reserves nothing.
+		// Without a reservation, reading w.buf or the hints could race with the writer.
+		// Wake only for a whole nonempty chunk when no other reader or writer is queued.
+		// During backoff, wake only below minSkipClass so equal and larger classes skip.
+		if n > 0 && atomic.LoadInt32(&p.readers.n) == 0 &&
+			atomic.LoadInt32(&p.turn.n) == 0 && n == len(w.buf) &&
+			(p.skipEarlyWakes == 0 || uint8(bits.Len32(uint32(n))) < p.minSkipClass) {
+			p.done.ensureWake()
+		}
+		// Wake the writer when no bytes remain to reserve, whether readers reserved
+		// or the writer revoked them, unless a wake signal is already pending.
+		// A pending signal suffices because consume adds to w.copied before this load,
+		// and the writer clears wakePending before it rechecks w.copied.
+		if w.consume(b[:n], left) && atomic.LoadUint32(&p.done.wakePending) == 0 {
 			p.done.wakeOne()
 		}
 		if n < left {
@@ -281,6 +303,7 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 		return size, nil
 	}
 	s := &p.done
+	var waits int
 	s.enter()
 	for atomic.LoadUint64(&w.copied) != total {
 		if flags := atomic.LoadUint32(&p.flags); flags != 0 || p.wd.exceeded(epoch) {
@@ -288,15 +311,65 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 				// Wait only for the copies readers already reserved.
 				for atomic.LoadUint64(&w.copied) != reserved {
 					s.c.Wait()
+					atomic.StoreUint32(&s.wakePending, 0)
 				}
 				s.leave()
 				return int(reserved), p.writeErr(flags)
 			}
 		}
+		waits++
 		s.c.Wait()
+		atomic.StoreUint32(&s.wakePending, 0)
 	}
 	s.leave()
+	if waits > 1 || p.wakeBackoff != 0 {
+		p.updateWakeBackoff(size, waits)
+	}
 	return size, nil
+}
+
+// updateWakeBackoff tunes early wakes after a chunk is fully copied.
+// It ignores empty writes and uses extra waits as a hint to skip early wakes,
+// though other wake-ups can also cause extra waits.
+// The cutoff and backoff level only change once no skips remain.
+func (p *pipe) updateWakeBackoff(size, waits int) {
+	if size == 0 {
+		// Ignore empty writes. Readers never wake the writer early for them,
+		// so there is nothing to tune.
+		return
+	}
+	class := uint8(bits.Len32(uint32(size)))
+	if p.skipEarlyWakes != 0 {
+		// Keep the cutoff fixed while skips remain.
+		// Readers may still wake the writer early for smaller classes,
+		// and for any class once skips run out.
+		if class >= p.minSkipClass || waits > 1 {
+			// Consume one skip if the write is at or above the cutoff,
+			// or if the writer waited again. Otherwise leave skipEarlyWakes unchanged.
+			p.skipEarlyWakes--
+		}
+	} else if waits > 1 {
+		// A second wait may mean the writer woke before copying finished.
+		// Start skipping early wakes for this class and larger.
+		if class != p.minSkipClass {
+			// Set minSkipClass to this class so backoff covers it and larger sizes.
+			// Restart wakeBackoff so it starts with a short skip count.
+			p.minSkipClass = class
+			p.wakeBackoff = 0
+		}
+		if p.wakeBackoff < 127 {
+			// Increase wakeBackoff to retry early wakes less often.
+			// Below 127 it grows (126 becomes 254).
+			// At 127 or more it stays unchanged to avoid uint8 overflow.
+			p.wakeBackoff = 2*p.wakeBackoff + 2
+		}
+		p.skipEarlyWakes = p.wakeBackoff
+	} else if class == p.minSkipClass && p.wakeBackoff != 0 {
+		// A write of exactly the cutoff class finished without an extra wait.
+		// Lower wakeBackoff so readers retry early wakes sooner
+		// if this class backs off again.
+		p.wakeBackoff--
+	}
 }
 
 // acquireWriter waits for the previous Write without holding a mutex over I/O.
