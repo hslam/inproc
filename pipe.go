@@ -123,7 +123,7 @@ type pipe struct {
 	// A size class is bits.Len32(size). Sizes 4-7 are class 3 and 8-15 are class 4.
 	minSkipClass   uint8 // During backoff, this class and larger never wake the writer early, while smaller ones may.
 	skipEarlyWakes uint8 // Remaining skips. Zero allows retrying early writer wakes and updating minSkipClass.
-	wakeBackoff    uint8 // Backoff level used to calculate later skip counts. It may change before reuse.
+	wakeBackoff    uint8 // Controls the skip count for the next backoff. Only changes when skipEarlyWakes is zero.
 
 	readers sleeper // Readers waiting for a write.
 	done    sleeper // The active writer waiting for readers to finish copying.
@@ -303,6 +303,9 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 		return size, nil
 	}
 	s := &p.done
+	// waits tracks writer waits after an early signal from read.
+	// 0 means no early signal was seen, 1 means the writer did not wait again,
+	// and higher means the writer waited again after seeing one.
 	var waits int
 	s.enter()
 	for atomic.LoadUint64(&w.copied) != total {
@@ -317,9 +320,13 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 				return int(reserved), p.writeErr(flags)
 			}
 		}
-		waits++
 		s.c.Wait()
-		atomic.StoreUint32(&s.wakePending, 0)
+		if atomic.LoadUint32(&s.wakePending) != 0 {
+			waits = 1
+			atomic.StoreUint32(&s.wakePending, 0)
+		} else if waits != 0 {
+			waits++
+		}
 	}
 	s.leave()
 	if waits > 1 || p.wakeBackoff != 0 {
@@ -329,8 +336,8 @@ func (p *pipe) awaitCopied(w *pendingWrite, size int, epoch uint64) (int, error)
 }
 
 // updateWakeBackoff tunes early wakes after a chunk is fully copied.
-// It ignores empty writes and uses extra waits as a hint to skip early wakes,
-// though other wake-ups can also cause extra waits.
+// It ignores empty writes and uses waits after an early signal as a hint,
+// since other wake-ups can still cause extra waits.
 // The cutoff and backoff level only change once no skips remain.
 func (p *pipe) updateWakeBackoff(size, waits int) {
 	if size == 0 {
@@ -349,11 +356,17 @@ func (p *pipe) updateWakeBackoff(size, waits int) {
 			p.skipEarlyWakes--
 		}
 	} else if waits > 1 {
-		// A second wait may mean the writer woke before copying finished.
-		// Start skipping early wakes for this class and larger.
+		// Waiting again after an early signal suggests the writer woke too soon.
+		if p.minSkipClass != 0 && class > p.minSkipClass {
+			// A larger write tells us little about smaller classes, so keep the
+			// cutoff and level. Vary skips by 0 or 1 so retries do not always
+			// hit the same write in a repeating cycle.
+			p.skipEarlyWakes = p.wakeBackoff + uint8(bits.OnesCount32(p.generation*p.generation)&1)
+			return
+		}
 		if class != p.minSkipClass {
-			// Set minSkipClass to this class so backoff covers it and larger sizes.
-			// Restart wakeBackoff so it starts with a short skip count.
+			// Move the cutoff down, or set it first, so backoff covers this class and larger.
+			// Restart wakeBackoff so the new cutoff starts with a short skip count.
 			p.minSkipClass = class
 			p.wakeBackoff = 0
 		}
@@ -364,11 +377,16 @@ func (p *pipe) updateWakeBackoff(size, waits int) {
 			p.wakeBackoff = 2*p.wakeBackoff + 2
 		}
 		p.skipEarlyWakes = p.wakeBackoff
-	} else if class == p.minSkipClass && p.wakeBackoff != 0 {
-		// A write of exactly the cutoff class finished without an extra wait.
-		// Lower wakeBackoff so readers retry early wakes sooner
-		// if this class backs off again.
-		p.wakeBackoff--
+	} else if waits == 1 && class == p.minSkipClass && p.wakeBackoff != 0 {
+		// The writer saw an early signal at the cutoff class and did not
+		// wait again. Only this class shows early wakes work here again,
+		// so step the level down to retry sooner.
+		p.wakeBackoff >>= 1
+		if p.wakeBackoff == 0 {
+			// Raise the cutoff one class and reset wakeBackoff to 2 without starting skips yet.
+			p.minSkipClass++
+			p.wakeBackoff = 2
+		}
 	}
 }
 
